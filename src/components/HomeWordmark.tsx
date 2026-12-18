@@ -10,6 +10,9 @@ import { Wordmark, wordmarkClass } from '@/components/Wordmark';
 // has been typed, every key that is not a letter or digit are left alone, so keyboard navigation
 // and scrolling work as before. The app is its own static page with its own look, shown in a frame;
 // it is only loaded the first time the window opens, and kept for the next time.
+// Phones and tablets have no keyboard until a text field is focused, so on touch screens an invisible
+// field lies over the wordmark: tapping the wordmark (or its cursor) focuses it and brings up the
+// keyboard, and what is typed there drives the same prompt. The field's return key is Enter.
 const WORD = 'lov';
 const MAX = 16;
 const IDLE_MS = 8000;
@@ -21,6 +24,8 @@ export function HomeWordmark({ className }: { className: string }) {
   const [loaded, setLoaded] = useState(false);
   const [shown, setShown] = useState(false);
   const [typed, setTyped] = useState('');
+  const field = useRef<HTMLInputElement>(null);
+  const setText = useRef<(t: string) => void>(() => {});
 
   function open() {
     const d = dialog.current;
@@ -43,9 +48,11 @@ export function HomeWordmark({ className }: { className: string }) {
     let text = '', idle: ReturnType<typeof setTimeout> | undefined;
     const set = (t: string) => {
       text = t; setTyped(t);
+      if (field.current && field.current.value !== t) field.current.value = t;
       clearTimeout(idle);
       if (t) idle = setTimeout(() => set(''), IDLE_MS);
     };
+    setText.current = set;
     function onKey(e: KeyboardEvent) {
       if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
       if (dialog.current?.open) return;
@@ -76,10 +83,29 @@ export function HomeWordmark({ className }: { className: string }) {
     } catch {}
   }
 
+  function onFieldInput(e: React.FormEvent<HTMLInputElement>) {
+    setText.current(e.currentTarget.value.toLowerCase().replace(/^\s+/, '').slice(0, MAX));
+  }
+
+  function onFieldKey(e: React.KeyboardEvent<HTMLInputElement>) {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (e.currentTarget.value.trim().toLowerCase() === WORD) {
+        e.currentTarget.blur();
+        setText.current('');
+        open();
+      }
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      setText.current('');
+      e.currentTarget.blur();
+    }
+  }
+
   const fade = 'transition-opacity duration-200 motion-reduce:transition-none';
   return (
     <>
-      <p className={`${wordmarkClass} ${className}`}>
+      <p className={`relative ${wordmarkClass} ${className}`}>
         {typed ? (
           <>
             <span className="whitespace-pre">{typed}</span>
@@ -87,6 +113,22 @@ export function HomeWordmark({ className }: { className: string }) {
             <span key={typed.length} className="inline-block w-[.05em] min-w-[2px] h-[.9em] ml-[.04em] bg-signal animate-blink" aria-hidden="true"></span>
           </>
         ) : <Wordmark />}
+        {/* Touch screens only. 16px text keeps iOS from zooming in when the field is focused. */}
+        <input
+          ref={field}
+          type="text"
+          tabIndex={-1}
+          aria-hidden="true"
+          autoComplete="off"
+          autoCorrect="off"
+          autoCapitalize="none"
+          spellCheck={false}
+          enterKeyHint="go"
+          maxLength={MAX}
+          onInput={onFieldInput}
+          onKeyDown={onFieldKey}
+          className="absolute inset-0 hidden h-full w-full cursor-default border-0 bg-transparent p-0 text-[16px] text-transparent caret-transparent opacity-0 outline-none pointer-coarse:block"
+        />
       </p>
       <dialog
         ref={dialog}

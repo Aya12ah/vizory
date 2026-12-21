@@ -9,7 +9,7 @@
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
     "parity": "node tools/parity/parity.mjs",
-    "test": "node --test --experimental-strip-types tools/lead/engine.test.mjs"
+    "test": "node --test --experimental-strip-types tools/lead/engine.test.mjs tools/backgammon/engine.test.mjs"
   },
   "dependencies": {
     "@mdx-js/loader": "^3.1.1",

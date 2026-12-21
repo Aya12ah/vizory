@@ -4,33 +4,39 @@ import { Wordmark, wordmarkClass } from '@/components/Wordmark';
 
 // The front page's large wordmark doubles as a hidden prompt. Typing on the front page replaces
 // "vizory" with what is typed, and the wordmark's cursor becomes a thin text cursor after it.
-// Enter on the word "lov" opens Danny's law lookup app (public/lov/) in a window on top of the page;
-// there is deliberately no link to it anywhere on the site. Backspace deletes, Esc or a pause
+// Enter on one of the words in APPS opens that app in a window on top of the page: "lov" opens Danny's
+// law lookup app (public/lov/), "backgammon" his online backgammon game (public/backgammon/). There is
+// deliberately no link to them anywhere on the site. Backspace deletes, Esc or a pause
 // brings "vizory" back. Keys typed into a field, keys pressed with a modifier and, until a letter
 // has been typed, every key that is not a letter or digit are left alone, so keyboard navigation
-// and scrolling work as before. The app is its own static page with its own look, shown in a frame;
-// it is only loaded the first time the window opens, and kept for the next time.
+// and scrolling work as before. Each app is its own static page with its own look, shown in a frame;
+// it is only loaded the first time its window opens, and kept (still running) for the next time.
 // Phones and tablets have no keyboard until a text field is focused, so on touch screens an invisible
 // field lies over the wordmark: tapping the wordmark (or its cursor) focuses it and brings up the
 // keyboard, and what is typed there drives the same prompt. The field's return key is Enter.
-const WORD = 'lov';
+const APPS = {
+  lov: { src: '/lov/index.html', label: 'Lovopslag' },
+  backgammon: { src: '/backgammon/index.html', label: 'Backgammon' },
+} as const;
+type AppWord = keyof typeof APPS;
+const isApp = (w: string): w is AppWord => Object.hasOwn(APPS, w);
 const MAX = 16;
 const IDLE_MS = 8000;
-const APP = '/lov/index.html';
-const LABEL = 'Lovopslag';
 
 export function HomeWordmark({ className }: { className: string }) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const [loaded, setLoaded] = useState(false);
+  const [loaded, setLoaded] = useState<AppWord[]>([]);
+  const [app, setApp] = useState<AppWord>('lov');
   const [shown, setShown] = useState(false);
   const [typed, setTyped] = useState('');
   const field = useRef<HTMLInputElement>(null);
   const setText = useRef<(t: string) => void>(() => {});
 
-  function open() {
+  function open(word: AppWord) {
     const d = dialog.current;
     if (!d || d.open) return;
-    setLoaded(true);
+    setApp(word);
+    setLoaded((l) => (l.includes(word) ? l : [...l, word]));
     d.showModal();
     // Let the closed state paint first, so the window grows into place.
     requestAnimationFrame(() => requestAnimationFrame(() => setShown(true)));
@@ -40,6 +46,8 @@ export function HomeWordmark({ className }: { className: string }) {
     const d = dialog.current;
     if (!d?.open) return;
     setShown(false);
+    // Give the keyboard back to the page, so a new word can be typed right away.
+    if (document.activeElement instanceof HTMLIFrameElement) document.activeElement.blur();
     const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
     setTimeout(() => d.close(), reduce ? 0 : 220);
   }
@@ -65,7 +73,8 @@ export function HomeWordmark({ className }: { className: string }) {
       }
       if (e.key === 'Enter') {
         e.preventDefault();
-        if (text.trim() === WORD) { set(''); open(); }
+        const word = text.trim();
+        if (isApp(word)) { set(''); open(word); }
         return;
       }
       if (e.key === 'Escape') { e.preventDefault(); set(''); return; }
@@ -90,10 +99,11 @@ export function HomeWordmark({ className }: { className: string }) {
   function onFieldKey(e: React.KeyboardEvent<HTMLInputElement>) {
     if (e.key === 'Enter') {
       e.preventDefault();
-      if (e.currentTarget.value.trim().toLowerCase() === WORD) {
+      const word = e.currentTarget.value.trim().toLowerCase();
+      if (isApp(word)) {
         e.currentTarget.blur();
         setText.current('');
-        open();
+        open(word);
       }
     } else if (e.key === 'Escape') {
       e.preventDefault();
@@ -132,7 +142,7 @@ export function HomeWordmark({ className }: { className: string }) {
       </p>
       <dialog
         ref={dialog}
-        aria-label={LABEL}
+        aria-label={APPS[app].label}
         onCancel={(e) => { e.preventDefault(); close(); }}
         onClick={(e) => { if (e.target === e.currentTarget) close(); }}
         className={`fixed inset-0 m-0 h-full max-h-none w-full max-w-none border-0 bg-transparent p-10 phone:p-2 backdrop:bg-transparent ${fade} ${shown ? 'opacity-100' : 'opacity-0'}`}
@@ -142,7 +152,7 @@ export function HomeWordmark({ className }: { className: string }) {
           className={`mx-auto flex h-full max-w-[1280px] flex-col overflow-hidden rounded-[6px] border border-line bg-panel transition-transform duration-200 ease-out motion-reduce:transition-none ${shown ? 'scale-100 translate-y-0' : 'scale-[0.97] translate-y-2'}`}
         >
           <div className="flex items-center justify-between border-b border-line px-4 py-2">
-            <span className="text-[13px] text-ink-soft">{LABEL}</span>
+            <span className="text-[13px] text-ink-soft">{APPS[app].label}</span>
             <button
               type="button"
               onClick={close}
@@ -152,7 +162,17 @@ export function HomeWordmark({ className }: { className: string }) {
               ×
             </button>
           </div>
-          {loaded && <iframe src={APP} title={LABEL} onLoad={onFrameLoad} className="block w-full flex-1 border-0 bg-white" />}
+          {loaded.map((w) => (
+            <iframe
+              key={w}
+              src={APPS[w].src}
+              title={APPS[w].label}
+              onLoad={onFrameLoad}
+              allow="clipboard-write"
+              hidden={w !== app}
+              className={`w-full flex-1 border-0 bg-white ${w === app ? 'block' : 'hidden'}`}
+            />
+          ))}
         </div>
       </dialog>
     </>

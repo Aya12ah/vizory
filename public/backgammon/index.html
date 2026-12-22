@@ -171,6 +171,7 @@ svg.board.dragging{cursor:grabbing}
       <button class="btn primary" id="againBtn" type="button">Ny runde</button>
     </div>
   </section>
+  <pre id="dbg" hidden style="font:11px/1.4 ui-monospace,monospace;white-space:pre-wrap;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px;margin-top:14px;max-height:40vh;overflow:auto"></pre>
 </main>
 
 <dialog class="rules" id="rules">
@@ -350,6 +351,7 @@ function send(msg) {
 
 function onData(c, msg) {
   if (!msg || typeof msg !== 'object') return;
+  if (msg.t !== 'ping') dbg('modtog ' + msg.t);
   if (msg.t === 'hello' && role === 'host') {
     if (guestToken && msg.token !== guestToken) { c.send({ t: 'full' }); setTimeout(() => c.close(), 500); return; }
     guestToken = msg.token;
@@ -375,6 +377,25 @@ function onData(c, msg) {
   }
 }
 
+// Fejlsøgning: med ?debug i adressen vises forbindelsens trin nederst på siden.
+const DEBUG = /[?&]debug/.test(location.search);
+const t0 = Date.now();
+function dbg(msg) {
+  if (!DEBUG) return;
+  const el = $('dbg');
+  el.hidden = false;
+  el.textContent += `${((Date.now() - t0) / 1000).toFixed(1).padStart(6)}s  ${msg}\n`;
+  el.scrollTop = el.scrollHeight;
+}
+function watchPc(c, label, tries = 0) {
+  const pc = c.peerConnection;
+  if (!pc) { if (tries < 50) setTimeout(() => watchPc(c, label, tries + 1), 100); return; }
+  pc.addEventListener('icecandidate', (e) => { if (e.candidate) dbg(`${label}: kandidat ${e.candidate.type || '?'} ${e.candidate.protocol || ''} ${e.candidate.address ? '' : '(skjult adresse)'}`); else dbg(`${label}: alle kandidater fundet`); });
+  pc.addEventListener('icecandidateerror', (e) => dbg(`${label}: kandidatfejl ${e.errorCode} ${e.url || ''} ${e.errorText || ''}`));
+  pc.addEventListener('iceconnectionstatechange', () => dbg(`${label}: ICE ${pc.iceConnectionState}`));
+  pc.addEventListener('connectionstatechange', () => dbg(`${label}: forbindelse ${pc.connectionState}`));
+}
+
 function attach(c) {
   c.on('data', (m) => onData(c, m));
   c.on('close', () => {
@@ -385,7 +406,7 @@ function attach(c) {
     else setStatus('warn', 'Venter på at modspilleren kommer tilbage');
     render();
   });
-  c.on('error', () => {});
+  c.on('error', (e) => dbg('forbindelsesfejl: ' + (e && (e.type || e.message))));
 }
 
 function connected() {
@@ -397,7 +418,11 @@ function connected() {
 
 function makePeer(id) {
   const p = id ? new Peer(id, { debug: 0 }) : new Peer({ debug: 0 });
-  p.on('disconnected', () => { setTimeout(() => { if (p === peer && !p.destroyed && p.disconnected) p.reconnect(); }, 2000); });
+  dbg(`opretter peer ${id || '(gæst)'}`);
+  p.on('open', (pid) => dbg('peer åben: ' + pid));
+  p.on('error', (e) => dbg('peer-fejl: ' + e.type + ' ' + (e.message || '')));
+  p.on('disconnected', () => {
+    dbg('mistede forbindelsen til PeerJS-serveren'); setTimeout(() => { if (p === peer && !p.destroyed && p.disconnected) p.reconnect(); }, 2000); });
   return p;
 }
 
@@ -414,7 +439,11 @@ function host(resuming) {
     $('waitStatus').textContent = 'Venter på din modspiller …';
     if (S) setStatus('warn', 'Venter på at modspilleren kommer tilbage');
   });
-  peer.on('connection', (c) => { c.on('open', () => attach(c)); });
+  peer.on('connection', (c) => {
+    dbg('gæst banker på');
+    watchPc(c, 'vært');
+    c.on('open', () => { dbg('kanal åben (vært)'); attach(c); });
+  });
   peer.on('error', (e) => {
     if (e.type === 'unavailable-id') {
       peer.destroy();
@@ -450,7 +479,9 @@ function connectToHost() {
   if (!peer || peer.destroyed) return;
   if (peer.disconnected) { peer.reconnect(); scheduleRetry(); return; }
   const c = peer.connect(PREFIX + code, { reliable: true, serialization: 'json' });
-  c.on('open', () => { conn = c; attach(c); c.send({ t: 'hello', token, s: S }); });
+  dbg('forbinder til ' + PREFIX + code);
+  watchPc(c, 'gæst');
+  c.on('open', () => { dbg('kanal åben (gæst)'); conn = c; attach(c); c.send({ t: 'hello', token, s: S }); });
 }
 
 function scheduleRetry() {

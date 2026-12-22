@@ -189,21 +189,17 @@ svg.board.dragging{cursor:grabbing}
 
 <script src="engine.js"></script>
 <script src="board.js"></script>
-<script src="peerjs.min.js"></script>
 <script>
 'use strict';
 // Spillet køres hos begge spillere med samme regler (engine.js). Den, hvis tur det er, slår terninger og
-// flytter, og sender hele stillingen til den anden efter hvert skridt. Forbindelsen er direkte mellem de to
-// browsere (WebRTC via PeerJS); PeerJS' gratis server bruges kun til at finde hinanden ud fra koden.
-// Den der starter (vært) spiller hvid, den der deltager spiller sort. Stillingen gemmes også i browseren,
-// så en genindlæst side kan fortsætte spillet, så længe den anden stadig har det åbent.
-const PREFIX = 'vizory-backgammon-';
+// flytter, og sender hele stillingen til vizory.dk efter hvert skridt; den anden henter den derfra
+// (se "forbindelse" nedenfor). Den der starter (vært) spiller hvid, den der deltager spiller sort.
+// Stillingen gemmes også i browseren og på serveren, så man kan genindlæse siden og fortsætte.
 const STORE = 'vizory-backgammon';
 const LETTERS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const $ = (id) => document.getElementById(id);
 
 let role = null, me = null, code = null, token = null, guestToken = null;
-let peer = null, conn = null, everConnected = false, retryTimer = null, retries = 0;
 let S = null;          // den fælles stilling
 let undo = [];         // denne turs tidligere stillinger (kun lokalt)
 let selected = null;   // valgt felt (eget felt, 25 = baren)
@@ -258,7 +254,7 @@ function freshState(prev) {
 function commit(next) {
   next.seq = (S ? S.seq : 0) + 1;
   S = next;
-  send({ t: 'state', s: S });
+  send();
   save();
   render();
   autoPass();
@@ -344,38 +340,18 @@ function valid(s) {
 }
 const esc = (t) => t.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 
-// ---------- forbindelse ----------
-function send(msg) {
-  if (conn && conn.open) { try { conn.send(msg); } catch {} }
-}
-
-function onData(c, msg) {
-  if (!msg || typeof msg !== 'object') return;
-  if (msg.t !== 'ping') dbg('modtog ' + msg.t);
-  if (msg.t === 'hello' && role === 'host') {
-    if (guestToken && msg.token !== guestToken) { c.send({ t: 'full' }); setTimeout(() => c.close(), 500); return; }
-    guestToken = msg.token;
-    if (conn && conn !== c) { try { conn.close(); } catch {} }
-    conn = c; everConnected = true;
-    if (msg.s && valid(msg.s) && (!S || msg.s.seq > S.seq)) S = msg.s;
-    if (!S) S = freshState(null);
-    c.send({ t: 'state', s: S });
-    save(); connected();
-    return;
-  }
-  if (msg.t === 'full') { leave(); $('lobbyErr').textContent = 'Det spil har allerede to spillere.'; return; }
-  if (msg.t === 'state' && msg.s) {
-    const s = msg.s;
-    if (!valid(s)) return;
-    if (!S || s.seq > S.seq || (s.seq === S.seq && role === 'guest')) {
-      S = s; undo = []; selected = null;
-      save();
-    }
-    if (role === 'guest') { everConnected = true; connected(); }
-    else render();
-    autoPass();
-  }
-}
+// ---------- forbindelse (relæ via vizory.dk) ----------
+// Begge spillere gemmer stillingen på vizory.dk (/api/bg) og venter der på den andens træk (long polling).
+// Det er almindelige HTTPS-kald, så det virker på alle netværk, og spillet ligger på serveren i en uge,
+// så man kan lukke siden og fortsætte senere.
+const API = '/api/bg';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let gen = 0;            // øges når et spil startes eller forlades, så gamle løkker stopper
+let online = false;     // svarer serveren?
+let guestHere = false;  // har gæsten meldt sig?
+let otherAgo = null;    // hvor længe siden modspilleren var forbi (ms)
+let pollAbort = null, kicked = false;
+let pending = null, sending = false;
 
 // Fejlsøgning: med ?debug i adressen vises forbindelsens trin nederst på siden.
 const DEBUG = /[?&]debug/.test(location.search);
@@ -387,128 +363,181 @@ function dbg(msg) {
   el.textContent += `${((Date.now() - t0) / 1000).toFixed(1).padStart(6)}s  ${msg}\n`;
   el.scrollTop = el.scrollHeight;
 }
-function watchPc(c, label, tries = 0) {
-  const pc = c.peerConnection;
-  if (!pc) { if (tries < 50) setTimeout(() => watchPc(c, label, tries + 1), 100); return; }
-  pc.addEventListener('icecandidate', (e) => { if (e.candidate) dbg(`${label}: kandidat ${e.candidate.type || '?'} ${e.candidate.protocol || ''} ${e.candidate.address ? '' : '(skjult adresse)'}`); else dbg(`${label}: alle kandidater fundet`); });
-  pc.addEventListener('icecandidateerror', (e) => dbg(`${label}: kandidatfejl ${e.errorCode} ${e.url || ''} ${e.errorText || ''}`));
-  pc.addEventListener('iceconnectionstatechange', () => dbg(`${label}: ICE ${pc.iceConnectionState}`));
-  pc.addEventListener('connectionstatechange', () => dbg(`${label}: forbindelse ${pc.connectionState}`));
+
+async function api(body) {
+  const r = await fetch(API, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), cache: 'no-store' });
+  const j = await r.json().catch(() => ({}));
+  dbg(`${body.op} → ${r.status}${j.error ? ' ' + j.error : ''}`);
+  return { status: r.status, ...j };
 }
 
-function attach(c) {
-  c.on('data', (m) => onData(c, m));
-  c.on('close', () => {
-    if (conn !== c) return;
-    conn = null;
-    setStatus('warn', 'Forbindelsen er afbrudt');
-    if (role === 'guest') { setStatus('warn', 'Forbindelsen er afbrudt – prøver igen'); scheduleRetry(); }
-    else setStatus('warn', 'Venter på at modspilleren kommer tilbage');
-    render();
-  });
-  c.on('error', (e) => dbg('forbindelsesfejl: ' + (e && (e.type || e.message))));
+// Send den nyeste stilling. Kommer der en nyere, mens en sendes, sendes kun den nyeste bagefter.
+function send() {
+  if (!role || !S) return;
+  pending = S;
+  if (!sending) flush(gen);
+}
+async function flush(myGen) {
+  sending = true;
+  while (pending && gen === myGen) {
+    const s = pending; pending = null;
+    for (let i = 0; gen === myGen; i++) {
+      try {
+        const r = await api({ op: 'put', code, token, s });
+        if (r.status === 200) { setOnline(true); break; }
+        if (r.status === 403 || r.status === 404 || r.status === 400) break;
+      } catch { dbg('put: ingen forbindelse'); }
+      setOnline(false);
+      await sleep(Math.min(1000 * 2 ** i, 8000));
+      if (pending) break; // en nyere stilling er på vej og indeholder også denne
+    }
+  }
+  sending = false;
 }
 
-function connected() {
-  retries = 0;
-  setStatus('ok', 'Forbundet');
+function setOnline(v) {
+  if (online === v) return;
+  online = v;
+  updateView();
+}
+
+// Vis det rigtige skærmbillede og den rigtige status ud fra hvad vi ved.
+function updateView() {
+  if (!role) return;
+  if (role === 'host' && !guestHere) {
+    show('wait'); renderWait();
+    $('waitStatus').textContent = online ? 'Venter på din modspiller …' : 'Forbinder …';
+    setStatus(online ? null : 'warn', online ? '' : 'Ingen forbindelse – prøver igen');
+    return;
+  }
   show('game');
+  if (!online) setStatus('warn', 'Ingen forbindelse – prøver igen');
+  else if (otherAgo === null || otherAgo > 30000) setStatus('warn', 'Modspilleren er ikke online');
+  else setStatus('ok', 'Forbundet');
   render();
 }
 
-function makePeer(id) {
-  const p = id ? new Peer(id, { debug: 0 }) : new Peer({ debug: 0 });
-  dbg(`opretter peer ${id || '(gæst)'}`);
-  p.on('open', (pid) => dbg('peer åben: ' + pid));
-  p.on('error', (e) => dbg('peer-fejl: ' + e.type + ' ' + (e.message || '')));
-  p.on('disconnected', () => {
-    dbg('mistede forbindelsen til PeerJS-serveren'); setTimeout(() => { if (p === peer && !p.destroyed && p.disconnected) p.reconnect(); }, 2000); });
-  return p;
-}
-
-function host(resuming) {
-  role = 'host'; me = 'w';
-  if (!code) code = newCode();
-  $('waitStatus').textContent = 'Forbinder …';
-  save();
-  if (!S) { show('wait'); renderWait(); }
-  else { show('game'); render(); setStatus('warn', 'Venter på modspilleren'); }
-  peer = makePeer(PREFIX + code);
-  peer.on('open', () => {
-    retries = 0;
-    $('waitStatus').textContent = 'Venter på din modspiller …';
-    if (S) setStatus('warn', 'Venter på at modspilleren kommer tilbage');
-  });
-  peer.on('connection', (c) => {
-    dbg('gæst banker på');
-    watchPc(c, 'vært');
-    c.on('open', () => { dbg('kanal åben (vært)'); attach(c); });
-  });
-  peer.on('error', (e) => {
-    if (e.type === 'unavailable-id') {
-      peer.destroy();
-      if (resuming || S) { retryLater(() => host(true), 'Genopretter spillet …'); }
-      else { code = null; host(false); }
-    } else if (['network', 'server-error', 'socket-error', 'socket-closed'].includes(e.type)) {
-      setStatus('warn', 'Ingen forbindelse til nettet – prøver igen');
-      peer.destroy(); retryLater(() => host(true));
+async function pollLoop(myGen) {
+  let failures = 0, first = true;
+  while (gen === myGen) {
+    const ctrl = new AbortController();
+    pollAbort = ctrl;
+    const timer = setTimeout(() => ctrl.abort(), 30000);
+    try {
+      const r = await fetch(`${API}?code=${code}&token=${token}&since=${S ? S.seq : -1}${first ? '&now' : ''}`, { signal: ctrl.signal, cache: 'no-store' });
+      first = false;
+      clearTimeout(timer);
+      const j = await r.json().catch(() => ({}));
+      if (gen !== myGen) return;
+      if (r.status === 404 || r.status === 403) {
+        dbg('poll → ' + r.status);
+        leave();
+        $('lobbyErr').textContent = 'Spillet findes ikke længere på serveren.';
+        return;
+      }
+      if (r.status !== 200) throw new Error('status ' + r.status);
+      failures = 0;
+      otherAgo = j.otherAgo;
+      guestHere = !!j.guest;
+      if (j.s && valid(j.s) && (!S || j.s.seq > S.seq)) {
+        dbg('ny stilling ' + j.s.seq);
+        S = j.s; undo = []; selected = null;
+        save();
+        autoPass();
+      }
+      online = true;
+      updateView();
+    } catch (e) {
+      clearTimeout(timer);
+      if (gen !== myGen) return;
+      if (kicked) { kicked = false; continue; }
+      failures++;
+      dbg('poll fejl: ' + (e && e.message));
+      online = false;
+      updateView();
+      await sleep(Math.min(1000 * failures, 5000));
     }
-  });
+  }
+}
+// Når siden kommer frem igen (fx telefonen låses op), hentes stillingen med det samme.
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && pollAbort) { kicked = true; pollAbort.abort(); }
+});
+
+async function host(resuming) {
+  role = 'host'; me = 'w';
+  const myGen = ++gen;
+  if (!token) token = newCode() + newCode();
+  if (!code) code = newCode();
+  if (!S) S = freshState(null);
+  guestHere = resuming && !!S && S.seq > 1;
+  online = false;
+  save();
+  updateView();
+  for (let i = 0; gen === myGen; i++) {
+    try {
+      const r = await api({ op: 'create', code, token, s: S });
+      if (gen !== myGen) return;
+      if (r.status === 200) break;
+      if (r.status === 409 && !resuming) { code = newCode(); save(); renderWait(); continue; }
+      if (r.status === 409) { leave(); $('lobbyErr').textContent = 'Koden bruges nu af et andet spil.'; return; }
+      if (r.status === 503) { leave(); $('lobbyErr').textContent = 'Spillet er ikke sat op på serveren endnu.'; return; }
+    } catch { dbg('create: ingen forbindelse'); }
+    online = false; updateView();
+    await sleep(Math.min(1000 * 2 ** i, 8000));
+  }
+  online = true;
+  updateView();
+  pollLoop(myGen);
 }
 
-function join(c, resuming) {
+async function join(c, resuming) {
   role = 'guest'; me = 'b'; code = c;
+  const myGen = ++gen;
   if (!token) token = newCode() + newCode();
   save();
-  if (S) { show('game'); render(); }
   setStatus('warn', 'Forbinder …');
-  peer = makePeer();
-  peer.on('open', () => connectToHost());
-  peer.on('error', (e) => {
-    if (e.type === 'peer-unavailable') {
-      if (!everConnected && !resuming) { leave(); $('lobbyErr').textContent = `Fandt intet spil med koden ${c}. Tjek koden, og at din modspiller har spillet åbent.`; }
-      else { setStatus('warn', 'Venter på at modspilleren kommer tilbage'); scheduleRetry(); }
-    } else if (['network', 'server-error', 'socket-error', 'socket-closed'].includes(e.type)) {
-      setStatus('warn', 'Ingen forbindelse til nettet – prøver igen');
-      peer.destroy(); retryLater(() => join(code, true));
-    }
-  });
-}
-
-function connectToHost() {
-  if (!peer || peer.destroyed) return;
-  if (peer.disconnected) { peer.reconnect(); scheduleRetry(); return; }
-  const c = peer.connect(PREFIX + code, { reliable: true, serialization: 'json' });
-  dbg('forbinder til ' + PREFIX + code);
-  watchPc(c, 'gæst');
-  c.on('open', () => { dbg('kanal åben (gæst)'); conn = c; attach(c); c.send({ t: 'hello', token, s: S }); });
-}
-
-function scheduleRetry() {
-  if (retryTimer) return;
-  retryTimer = setTimeout(() => { retryTimer = null; if (role === 'guest' && !(conn && conn.open)) connectToHost(); }, 3000);
-}
-function retryLater(fn, text) {
-  if (text) setStatus('warn', text);
-  clearTimeout(retryTimer);
-  retries++;
-  retryTimer = setTimeout(() => { retryTimer = null; fn(); }, Math.min(3000 * retries, 15000));
+  if (S) { show('game'); render(); }
+  for (let i = 0; gen === myGen; i++) {
+    try {
+      const r = await api({ op: 'join', code, token });
+      if (gen !== myGen) return;
+      if (r.status === 200) {
+        if (r.role === 'host') { role = 'host'; me = 'w'; }
+        guestHere = true;
+        otherAgo = r.otherAgo;
+        if (r.s && valid(r.s) && (!S || r.s.seq >= S.seq)) { S = r.s; undo = []; selected = null; }
+        else if (S && r.seq < S.seq) send();
+        save();
+        online = true;
+        updateView();
+        autoPass();
+        pollLoop(myGen);
+        return;
+      }
+      if (r.status === 404) { leave(); $('lobbyErr').textContent = `Fandt intet spil med koden ${c}. Tjek koden.`; return; }
+      if (r.status === 409) { leave(); $('lobbyErr').textContent = 'Det spil har allerede to spillere.'; return; }
+      if (r.status === 503) { leave(); $('lobbyErr').textContent = 'Spillet er ikke sat op på serveren endnu.'; return; }
+      if (r.status === 400) { leave(); $('lobbyErr').textContent = 'Koden er ikke gyldig.'; return; }
+    } catch { dbg('join: ingen forbindelse'); }
+    setStatus('warn', 'Ingen forbindelse – prøver igen');
+    await sleep(Math.min(1000 * 2 ** i, 8000));
+  }
 }
 
 function leave() {
-  clearTimeout(retryTimer); retryTimer = null; clearTimeout(passTimer);
-  try { conn && conn.close(); } catch {}
-  try { peer && peer.destroy(); } catch {}
-  peer = conn = null; role = me = code = token = guestToken = null; S = null; undo = []; selected = null; everConnected = false; rendered = false;
+  gen++;
+  clearTimeout(passTimer);
+  if (pollAbort) { try { pollAbort.abort(); } catch {} }
+  pollAbort = null; pending = null;
+  role = me = code = token = guestToken = null; S = null; undo = []; selected = null; rendered = false;
+  online = false; guestHere = false; otherAgo = null;
   forget();
   setStatus(null);
-  history.replaceState(null, '', location.pathname);
+  history.replaceState(null, '', location.pathname + location.search);
   show('lobby');
   renderLobby();
 }
-
-// Hold forbindelsen vågen.
-setInterval(() => send({ t: 'ping' }), 10000);
 
 // ---------- tegning ----------
 const board = BoardView.create($('board'), {
@@ -525,7 +554,7 @@ const board = BoardView.create($('board'), {
   onRollEnd: () => render(),
 });
 
-function diceSpec(online) {
+function diceSpec() {
   if (S.phase === 'move') {
     let items, side;
     if (S.opening) { items = [{ v: S.opening.w, c: 'w' }, { v: S.opening.b, c: 'b' }]; side = 'split'; }
@@ -538,15 +567,14 @@ function diceSpec(online) {
     for (const it of items) { const i = left.indexOf(it.v); if (i >= 0) { left.splice(i, 1); it.used = false; } else it.used = true; }
     return { side, items, rollId: S.rollId || 0, animate: rendered };
   }
-  if (S.phase === 'roll' && myTurn() && online) return { prompt: me };
+  if (S.phase === 'roll' && myTurn()) return { prompt: me };
   return null;
 }
 
 function render() {
   if (!S) return;
   const pos = S.pos, them = opp();
-  const online = conn && conn.open;
-  board.setDice(diceSpec(online));
+  board.setDice(diceSpec());
   const busy = board.rolling;
   const moves = busy ? [] : legal();
   if (canMove() && !busy && pos.bar[me] > 0) selected = 25;
@@ -571,13 +599,11 @@ function render() {
 
   // Knapper og besked
   $('rollBtn').hidden = !(myTurn() && S.phase === 'roll');
-  $('rollBtn').disabled = !online;
   $('undoBtn').hidden = !canMove() || busy;
   $('undoBtn').disabled = !undo.length;
   const mandatory = moves.some((m) => m.kind !== 'wrap');
   $('endBtn').hidden = !canMove() || busy || mandatory || (!moves.length && !undo.length);
   $('againBtn').hidden = S.phase !== 'over';
-  $('againBtn').disabled = !online;
 
   let msg;
   if (S.phase === 'over') {
@@ -599,7 +625,8 @@ function render() {
     else msg = S.phase === 'roll' ? 'Modspillerens tur.' : `Modspilleren slog ${S.dice[0]} og ${S.dice[1]} og flytter …`;
   }
   if (S.note && S.phase !== 'over') msg += `<br><small>${esc(S.note.charAt(0).toUpperCase() + S.note.slice(1))}.</small>`;
-  if (!online) msg += '<br><small>Ikke forbundet til modspilleren lige nu.</small>';
+  if (!online) msg += '<br><small>Ingen forbindelse til serveren lige nu – dine træk sendes, så snart den er tilbage.</small>';
+  else if (otherAgo === null || otherAgo > 30000) msg += '<br><small>Modspilleren er ikke online lige nu. Dine træk gemmes, så de ses, når modspilleren kommer tilbage.</small>';
   $('msg').innerHTML = msg;
 }
 
@@ -612,7 +639,7 @@ function renderLobby() {
   const saved = load();
   const has = saved && saved.code && saved.role;
   $('resumeCard').hidden = !has;
-  if (has) $('resumeText').textContent = `Du har et spil med koden ${saved.code}${saved.S ? `, runde ${saved.S.round}` : ''}. Din modspiller skal også have det åbent.`;
+  if (has) $('resumeText').textContent = `Du har et spil med koden ${saved.code}${saved.S ? `, runde ${saved.S.round}` : ''}. Spillet er gemt, så I kan fortsætte, hvor I slap.`;
 }
 
 // ---------- tryk ----------
